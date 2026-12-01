@@ -18,7 +18,7 @@
   "type": "hello",
   "token": "dev_...",
   "kind": "gsm",
-  "firmware": "sim7600-gateway/1.3.7",
+  "firmware": "sim7600-gateway/1.3.8",
   "hardware": "SIM7600E-H",
   "capabilities": ["calls", "sms", "dtmf", "audio_in", "audio_out"],
   "device_id": "sim7600-gateway-01",
@@ -58,6 +58,7 @@
 |---|---|---|---|
 | `call` | `{action:"dial", number, call_id, say?, mode?, bridge_room?, bridge_endpoint_id?}` | `ATD<number>;`, затем после ответа — TTS `say` и/или `call.bridge` | `done` после принятия модемом |
 | `call` | `{action:"answer", number, call_id, mode?, bridge_room?, bridge_endpoint_id?}` | `ATA` + голосовой цикл или `call.bridge` | `done`; `failed`, если аудио недоступно |
+| `call` | `{action:"bridge", call_id, bridge_room?, bridge_endpoint_id?}` | Запрашивает перевод текущего GSM-звонка на указанную колонку | `done` после отправки запроса. Аудио переходит на колонку после `intercom.active` |
 | `call` | `{action:"hangup", number, call_id}` | `AT+CHUP` (fallback `ATH`) | `done`, затем `call.state ended` |
 | `call` | `{number, reason:"reminder"/"automation", text}` | `ATD<number>;` | `done` |
 | `sms` | `{number, text<=1000, person_id?}` | PDU (GSM-7/UCS-2, concat) | `done` после `+CMGS`/OK |

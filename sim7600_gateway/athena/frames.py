@@ -96,7 +96,7 @@ def device_event(event: str, data: dict[str, Any] | None = None) -> dict[str, An
 def call_bridge(
     *,
     room: str = "",
-    target_endpoint_id: str | None = None,
+    target_endpoint_id: int | str | None = None,
     endpoint: str | None = None,
     call_number: str | None = None,
 ) -> dict[str, Any]:

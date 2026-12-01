@@ -76,6 +76,7 @@ class AthenaClient:
         status_provider: StatusProvider | None = None,
         on_frame: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
         on_audio: Callable[[bytes], Awaitable[None] | None] | None = None,
+        on_disconnect: Callable[[], Awaitable[None]] | None = None,
     ):
         self.config = config
         self._state_dir = state_dir
@@ -83,6 +84,7 @@ class AthenaClient:
         self._status_provider = status_provider
         self._on_frame = on_frame
         self._on_audio = on_audio
+        self._on_disconnect = on_disconnect
         self._state_path = state_dir / "athena_state.json"
 
         self._ws: Any = None
@@ -296,6 +298,11 @@ class AthenaClient:
                     await heartbeat_task
                 self._connected = False
                 self._ws = None
+                if self._on_disconnect is not None and not self._stopping:
+                    try:
+                        await self._on_disconnect()
+                    except Exception:
+                        log.exception("не удалось очистить состояние после отключения Athena")
 
     async def _read_loop(self, ws: Any) -> None:
         while True:
@@ -327,16 +334,18 @@ class AthenaClient:
             await self._handle_command(message)
         elif kind == "heartbeat.ack":
             return
-        elif kind == "error":
-            log.warning("ошибка ядра: %s — %s", message.get("code"), message.get("message"))
         elif kind == "welcome":
             self._welcome = message
         elif self._on_frame is not None:
             # audio.url / assistant.reply / asr.* / intercom.* are consumed by
             # the bridge, not by the command dispatcher.
+            if kind == "error":
+                log.warning("ошибка ядра: %s — %s", message.get("code"), message.get("message"))
             result = self._on_frame(message)
             if asyncio.iscoroutine(result):
                 await result
+        elif kind == "error":
+            log.warning("ошибка ядра: %s — %s", message.get("code"), message.get("message"))
         else:
             log.debug("кадр от ядра пропущен: %s", kind)
 

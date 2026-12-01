@@ -55,6 +55,7 @@ class GatewayBridge:
             status_provider=lambda: self.modem.snapshot.to_dict(),
             on_frame=self._on_protocol_frame,
             on_audio=self._on_core_audio,
+            on_disconnect=self._on_core_disconnect,
         )
 
         self.voice = CallVoiceSession(
@@ -72,6 +73,7 @@ class GatewayBridge:
         self._intercom_session: int | None = None
         self._bridge_pending = False
         self._bridge_timeout_task: asyncio.Task | None = None
+        self._bridge_request_lock = asyncio.Lock()
         self._pcm_enabled = False
         self._audio_error: str | None = None
         self._background: set[asyncio.Task] = set()
@@ -236,24 +238,16 @@ class GatewayBridge:
         number = data.get("number") or ""
         modem_config = self.config.modem
         if modem_config.bridge_room and (known or not modem_config.bridge_known_only):
-            if not await self._audio_available():
-                log.warning("входящий звонок: аудио недоступно, не отвечаю (%s)", self._audio_error)
-                return
             await asyncio.sleep(0.4)
-            result = await self.modem.answer()
-            if not result.ok:
-                log.warning("не удалось ответить на звонок: %s", result.error)
-                return
             bridged = await self.start_bridge(modem_config.bridge_room, None)
             if bridged.get("ok"):
                 log.info(
-                    "звонок %s соединён с комнатой «%s»",
+                    "запрошен перевод звонка %s в комнату «%s»",
                     mask_numbers(number),
                     modem_config.bridge_room,
                 )
             else:
                 log.warning("call.bridge не отправлен: %s", bridged.get("error"))
-                await self._bridge_failed(str(bridged.get("error") or "call.bridge failed"))
             return
         if known and modem_config.auto_answer:
             # Never answer without a working audio path: the caller would hear
@@ -278,6 +272,10 @@ class GatewayBridge:
         ok, _capture, _playback, error = await audio_devices(self.config.audio_bridge)
         self._audio_error = error
         return ok
+
+    def _bridge_pcm_valid(self) -> bool:
+        audio = self.config.audio_bridge
+        return audio.sample_rate == 16000 and audio.chunk_ms == 20
 
     async def _set_pcm(self, enabled: bool) -> bool:
         if enabled:
@@ -316,35 +314,16 @@ class GatewayBridge:
             log.warning("PCM-маршрут не подтвердил запись; продолжаю без блокировки")
         return True
 
-    async def _open_call_audio(self, *, with_voice: bool) -> bool:
-        """Enable the PCM route for an outgoing call the callee has answered."""
-        if not self.config.audio_bridge.enabled:
-            log.warning("звонок: audio_bridge.enabled = false, аудио не открывается")
-            return False
-        if not await self._audio_available():
-            log.warning("звонок: аудио недоступно (%s)", self._audio_error)
-            return False
-        if with_voice and not await self._start_voice_call():
-            log.warning("звонок: голосовой цикл не поднялся")
-            return False
-        if not await self._set_pcm(True):
-            log.warning("звонок: не удалось включить PCM-маршрут")
-            return False
-        if not await self.voice.prime():
-            log.warning("PCM-маршрут не подтвердил запись; продолжаю без блокировки")
-        return True
-
     async def _bridge_after_pickup(self, room: str, endpoint_id: Any) -> None:
         """Hand an outgoing call to a room speaker once the person answers."""
         try:
             for _ in range(60):
                 await asyncio.sleep(1.0)
                 if getattr(self.modem.snapshot, "call_active", False):
-                    opened = await self._open_call_audio(with_voice=False)
+                    if self.audio.active or self._bridge_pending:
+                        return
                     bridged = await self.start_bridge(room, endpoint_id)
                     if not bridged.get("ok"):
-                        if opened:
-                            await self._set_pcm(False)
                         log.warning(
                             "звонок: не удалось соединить с колонкой: %s", bridged.get("error")
                         )
@@ -406,8 +385,10 @@ class GatewayBridge:
         """A call.bridge request failed after ATA: keep the call alive if possible."""
         self._bridge_pending = False
         self._cancel_bridge_timeout()
-        await self.audio.stop()
+        await self._end_intercom("error")
         if not self.modem.snapshot.call_active:
+            return
+        if self.voice.active:
             return
         log.warning("call.bridge не удался (%s), пробую голосовой fallback", error)
         if await self._start_voice_call():
@@ -416,12 +397,11 @@ class GatewayBridge:
         with contextlib.suppress(Exception):
             await self.modem.hangup()
 
-    async def _schedule_bridge_timeout(self) -> None:
+    def _schedule_bridge_timeout(self) -> None:
         self._cancel_bridge_timeout()
 
         async def wait_bridge() -> None:
-            with contextlib.suppress(asyncio.CancelledError):
-                await asyncio.sleep(BRIDGE_CONFIRM_TIMEOUT)
+            await asyncio.sleep(BRIDGE_CONFIRM_TIMEOUT)
             if (
                 self._bridge_pending
                 and self.modem.snapshot.call_active
@@ -433,9 +413,9 @@ class GatewayBridge:
         self._bridge_timeout_task = asyncio.create_task(wait_bridge(), name="bridge-confirm")
 
     def _cancel_bridge_timeout(self) -> None:
-        if self._bridge_timeout_task is not None:
-            self._bridge_timeout_task.cancel()
-            self._bridge_timeout_task = None
+        task, self._bridge_timeout_task = self._bridge_timeout_task, None
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
 
     # ── Athena → gateway commands ───────────────────────────────────────────
 
@@ -481,25 +461,17 @@ class GatewayBridge:
                         )
                     return {"status": "done"}
                 return {"status": "failed", "error": result.error or "dial failed"}
-            if action == "answer":
+            if action in ("answer", "bridge"):
                 mode = str(payload.get("mode") or "assistant")
                 bridge_room = str(payload.get("bridge_room") or "")
                 bridge_endpoint = payload.get("bridge_endpoint_id")
-                wants_bridge = mode == "bridge" or bool(bridge_room) or bool(bridge_endpoint)
+                wants_bridge = (
+                    action == "bridge" or mode == "bridge" or bool(bridge_room) or bool(bridge_endpoint)
+                )
                 if wants_bridge:
-                    if not await self._audio_available():
-                        return {
-                            "status": "failed",
-                            "error": f"voice audio is unavailable: {self._audio_error}",
-                        }
-                    result = await self.modem.answer()
-                    if not result.ok:
-                        return {"status": "failed", "error": result.error}
-                    await self._stop_voice_call()
                     bridged = await self.start_bridge(bridge_room, bridge_endpoint)
                     if not bridged.get("ok"):
-                        await self._bridge_failed(str(bridged.get("error") or "call.bridge failed"))
-                        if self.modem.snapshot.call_active:
+                        if action == "answer" and self.voice.active:
                             return {
                                 "status": "done",
                                 "mode": "assistant",
@@ -600,56 +572,87 @@ class GatewayBridge:
                 log.exception("кадр %s не обработан голосовым циклом", kind)
         if kind == "intercom.ringing":
             session = frame.get("session_id")
-            if isinstance(session, int):
-                self._intercom_session = session
+            if not isinstance(session, int):
+                return
+            if (
+                frame.get("mode") != "bridge"
+                or not self.modem.snapshot.call_active
+                or not self._bridge_pcm_valid()
+                or not await self._audio_available()
+            ):
+                await self.athena.send_frame(
+                    {"type": "intercom.end", "session_id": session, "reason": "unavailable"}
+                )
+                return
+            if self._intercom_session is not None and self._intercom_session != session:
+                await self.athena.send_frame(
+                    {"type": "intercom.end", "session_id": session, "reason": "busy"}
+                )
+                return
+            self._intercom_session = session
             self._bridge_pending = True
-            self._cancel_bridge_timeout()
+            self._schedule_bridge_timeout()
             await self.bus.publish("intercom.ringing", frame)
             return
         if kind == "intercom.active":
             session = frame.get("session_id")
-            if isinstance(session, int):
-                self._intercom_session = session
+            if not isinstance(session, int) or self._intercom_session != session:
+                return
             self._bridge_pending = False
             self._cancel_bridge_timeout()
+            if not self.modem.snapshot.call_active:
+                await self._end_intercom("hangup")
+                return
+            await self._stop_voice_call()
+            if self._intercom_session != session:
+                return
             await self.bus.publish("intercom.active", frame)
             if not await self.audio.start():
-                log.warning(
-                    "intercom.active, но аудиомост не поднялся: %s",
-                    self.audio.status()["last_error"],
-                )
-                await self._end_intercom("error")
-                with contextlib.suppress(Exception):
-                    await self.modem.hangup()
+                error = self.audio.status()["last_error"] or "audio bridge unavailable"
+                await self._bridge_failed(error)
+            elif self._intercom_session != session:
+                await self.audio.stop()
             return
         if kind in ("intercom.ended", "intercom.end"):
+            session = frame.get("session_id")
+            if not isinstance(session, int) or self._intercom_session != session:
+                return
+            self._intercom_session = None
+            self._bridge_pending = False
+            self._cancel_bridge_timeout()
             await self.bus.publish(kind, frame)
             await self.audio.stop()
-            if kind == "intercom.ended":
-                self._intercom_session = None
-                self._bridge_pending = False
-                self._cancel_bridge_timeout()
+            if self.modem.snapshot.call_active:
+                reason = str(frame.get("reason") or "hangup")
+                if reason in ("hangup", "assistant", "declined", "completed"):
+                    await self.modem.hangup()
+                else:
+                    await self._bridge_failed(reason)
             return
         if kind == "intercom.ack":
             await self.bus.publish(kind, frame)
-            if frame.get("status") == "active":
-                self._bridge_pending = False
-                self._cancel_bridge_timeout()
-                if not await self.audio.start():
-                    await self._end_intercom("error")
             return
-        if kind == "event.ack" and frame.get("event") == "call.bridge":
+        if kind == "event.ack" and frame.get("event") == "call.bridge" and self._bridge_pending:
             self._schedule_bridge_timeout()
         await self.bus.publish(kind or "intercom.frame", frame)
 
     async def _on_core_error(self, frame: dict[str, Any]) -> None:
         code = str(frame.get("code") or "")
-        if code.startswith("bridge_") or self._bridge_pending:
+        if code.startswith("bridge_") and self._bridge_pending:
             log.warning("ядро отклонило мост: %s — %s", code, frame.get("message"))
             await self.bus.publish("bridge.error", frame)
             await self._bridge_failed(code or "core error")
             return
         await self.bus.publish("core.error", frame)
+
+    async def _on_core_disconnect(self) -> None:
+        if not self._bridge_pending and self._intercom_session is None:
+            return
+        self._bridge_pending = False
+        self._cancel_bridge_timeout()
+        await self._end_intercom("offline")
+        if self.modem.snapshot.call_active:
+            await self.modem.hangup()
 
     async def _on_voice_stopped(self, reason: str) -> None:
         if self._stopping:
@@ -677,13 +680,12 @@ class GatewayBridge:
                 await self.modem.hangup()
 
     async def _end_intercom(self, reason: str) -> None:
-        await self.audio.stop()
-        if self._intercom_session is None:
-            return
         session, self._intercom_session = self._intercom_session, None
-        await self.athena.send_frame(
-            {"type": "intercom.end", "session_id": session, "reason": reason}
-        )
+        await self.audio.stop()
+        if session is not None:
+            await self.athena.send_frame(
+                {"type": "intercom.end", "session_id": session, "reason": reason}
+            )
 
     async def _on_audio_capture(self, pcm: bytes) -> None:
         await self.athena.send_binary(pcm)
@@ -794,15 +796,9 @@ class GatewayBridge:
         return await self.modem.send_dtmf(digits)
 
     async def start_bridge(
-        self, room: str | None = None, endpoint_id: str | None = None
+        self, room: str | None = None, endpoint_id: int | str | None = None
     ) -> dict[str, Any]:
         """Answer the current GSM call (if ringing) and ask the core to bridge it."""
-        if not await self._audio_available():
-            return {"ok": False, "error": self._audio_error or "voice audio is unavailable"}
-        if self.modem.snapshot.ringing:
-            result = await self.modem.answer()
-            if not result.ok:
-                return {"ok": False, "error": result.error or "answer failed"}
         target: dict[str, Any] = {}
         target_room = room or self.config.modem.bridge_room
         if endpoint_id:
@@ -811,11 +807,27 @@ class GatewayBridge:
             target["room"] = target_room
         else:
             return {"ok": False, "error": "room or endpoint_id is required"}
-        target["call_number"] = self.modem.snapshot.caller or ""
-        sent = await self.athena.send_bridge(target)
-        self._bridge_pending = bool(sent)
-        if sent:
-            await self._schedule_bridge_timeout()
-        else:
-            self._cancel_bridge_timeout()
-        return {"ok": sent, "room": target.get("room"), "target_endpoint_id": endpoint_id}
+        async with self._bridge_request_lock:
+            if self._bridge_pending or self._intercom_session is not None:
+                return {"ok": False, "error": "a call bridge is already in progress"}
+            if not self.athena.connected:
+                return {"ok": False, "error": "Athena is offline"}
+            if not self.modem.snapshot.ringing and not self.modem.snapshot.call_active:
+                return {"ok": False, "error": "there is no current GSM call"}
+            if not self._bridge_pcm_valid():
+                return {"ok": False, "error": "Athena call bridge requires 16000 Hz and 20 ms frames"}
+            if not await self._audio_available():
+                return {"ok": False, "error": self._audio_error or "voice audio is unavailable"}
+            if self.modem.snapshot.ringing:
+                result = await self.modem.answer()
+                if not result.ok:
+                    return {"ok": False, "error": result.error or "answer failed"}
+            if not self.modem.snapshot.call_active:
+                return {"ok": False, "error": "the GSM call has ended"}
+            target["call_number"] = self.modem.snapshot.caller or ""
+            self._bridge_pending = True
+            self._schedule_bridge_timeout()
+            if not await self.athena.send_bridge(target):
+                await self._bridge_failed("call.bridge could not be sent")
+                return {"ok": False, "error": "call.bridge could not be sent"}
+            return {"ok": True, "room": target.get("room"), "target_endpoint_id": endpoint_id}
