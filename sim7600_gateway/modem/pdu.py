@@ -190,7 +190,7 @@ def _submit_pdu(
         if len(clean) % 2:
             clean += "F"
         swapped = "".join(clean[i + 1] + clean[i] for i in range(0, len(clean), 2))
-        smsc_field = f"{len(clean) // 2:02X}91{swapped}"
+        smsc_field = f"{1 + len(clean) // 2:02X}91{swapped}"
     else:
         smsc_field = "00"
     return SubmitPart(pdu=(smsc_field + tpdu).upper(), tpdu_length=len(tpdu) // 2)
@@ -373,7 +373,7 @@ def build_deliver(
         if len(clean) % 2:
             clean += "F"
         swapped_smsc = "".join(clean[i + 1] + clean[i] for i in range(0, len(clean), 2))
-        smsc_field = f"{len(clean) // 2:02X}91{swapped_smsc}"
+        smsc_field = f"{1 + len(clean) // 2:02X}91{swapped_smsc}"
     else:
         smsc_field = "00"
     return (smsc_field + tpdu).upper()
@@ -529,6 +529,32 @@ def _try_ucs2(ud: bytes, header_len: int, udhi: bool) -> str | None:
     return None
 
 
+def _decode_cyrillic_utf16(data: bytes) -> str | None:
+    if len(data) < 4 or len(data) % 2:
+        return None
+    if sum(byte in (0, 4) for byte in data[::2]) * 4 < len(data[::2]) * 3:
+        return None
+    try:
+        text = data.decode("utf-16-be")
+    except UnicodeDecodeError:
+        return None
+    if (sum("\u0400" <= char <= "\u04ff" for char in text) >= 2
+            and all(char.isprintable() or char in "\r\n\t" for char in text)):
+        return text
+    return None
+
+
+def decode_sms_text(text: str) -> str:
+    value = text.strip()
+    if len(value) < 8 or len(value) % 4:
+        return text
+    try:
+        data = bytes.fromhex(value)
+    except ValueError:
+        return text
+    return _decode_cyrillic_utf16(data) or text
+
+
 def parse_deliver(pdu_hex: str) -> DeliverSms:
     """Decode an SMS-DELIVER PDU (hex string, with SMSC field)."""
     raw = pdu_hex.strip().replace(" ", "").upper()
@@ -538,10 +564,12 @@ def parse_deliver(pdu_hex: str) -> DeliverSms:
 
     smsc_len = data[0]
     pos = 1 + smsc_len
-    if pos >= len(data):
+    if pos + 3 > len(data):
         raise SmsEncodingError("PDU has no TPDU")
 
     first_octet = data[pos]
+    if first_octet & 0x03:
+        raise SmsEncodingError("PDU is not SMS-DELIVER")
     pos += 1
     udhi = bool(first_octet & 0x40)
 
@@ -551,14 +579,16 @@ def parse_deliver(pdu_hex: str) -> DeliverSms:
     pos += 1
 
     if (toa & 0x70) == 0x50 or (toa & 0xF0) == 0xD0:  # alphanumeric
-        addr_bytes = (addr_len * 7 + 7) // 8
-        sender = _decode_7bit(data[pos : pos + addr_bytes], addr_len)
+        addr_bytes = (addr_len + 1) // 2
+        sender = _decode_7bit(data[pos : pos + addr_bytes], addr_len * 4 // 7)
         pos += addr_bytes
     else:
         addr_bytes = (addr_len + 1) // 2
         sender = _decode_numeric(toa, data[pos : pos + addr_bytes], addr_len)
         pos += addr_bytes
 
+    if pos + 10 > len(data):
+        raise SmsEncodingError("Incomplete SMS-DELIVER header")
     pos += 1  # TP-PID
     dcs = data[pos]
     pos += 1
@@ -571,14 +601,17 @@ def parse_deliver(pdu_hex: str) -> DeliverSms:
     ud = data[pos:]
 
     header_len, concat = _parse_udh(ud) if udhi else (0, None)
+    if udhi and not header_len:
+        raise SmsEncodingError("Incomplete SMS user-data header")
 
     alphabet = _sms_alphabet(dcs)
+    if alphabet in ("ucs2", "binary") and (udl > len(ud) or header_len > udl):
+        raise SmsEncodingError("Incomplete SMS user data")
     if alphabet == "ucs2":
-        body = ud[header_len:] if udhi else ud
-        text = body.decode("utf-16-be", errors="replace")
+        text = ud[header_len:udl].decode("utf-16-be", errors="replace")
     elif alphabet == "binary":
-        body = ud[header_len:] if udhi else ud
-        text = body.decode("utf-8", errors="replace")
+        body = ud[header_len:udl]
+        text = _decode_cyrillic_utf16(body) or body.decode("utf-8", errors="replace")
     else:  # GSM-7
         septets = _unpack_7bit(ud)
         if udhi:
@@ -590,14 +623,17 @@ def parse_deliver(pdu_hex: str) -> DeliverSms:
         # Some operators send UCS2 text under a GSM-7 data coding scheme. The
         # result reads as Greek/Latin gibberish («Ωòè!» instead of «Это!»), so
         # when that happens try the bytes as UTF-16 once more.
-        if _looks_garbled(text):
+        fixed = _decode_cyrillic_utf16(ud[header_len:])
+        if not fixed and _looks_garbled(text):
             fixed = _try_ucs2(ud, header_len, udhi)
-            if fixed:
-                text = fixed
+        if fixed:
+            text = fixed
+        elif (udl * 7 + 7) // 8 > len(ud):
+            raise SmsEncodingError("Incomplete GSM-7 user data")
 
     return DeliverSms(
         sender=sender,
-        text=text,
+        text=decode_sms_text(text) if concat is None else text,
         timestamp=timestamp,
         dcs=dcs,
         concat=concat,

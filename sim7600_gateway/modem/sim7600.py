@@ -14,7 +14,7 @@ from ..log import get_logger
 from ..util import mask_numbers, normalize_number, now_iso, percent_from_dbm
 from .at_channel import AtChannel, AtResult, Urc
 from .errors import ModemNotConnected, ModemTimeout, SmsError
-from .pdu import DeliverSms, SmsEncodingError, build_submit, parse_deliver
+from .pdu import DeliverSms, SmsEncodingError, build_submit, decode_sms_text, parse_deliver
 from .sms_assembler import SmsAssembler
 from .state import ACT_CODES, REGISTERED_STATES, REGISTRATION_STATES, ModemSnapshot, ModemState
 from .transport import BaseTransport
@@ -747,7 +747,7 @@ class Sim7600:
             "sms.incoming",
             {
                 "number": sender,
-                "text": assembled.text,
+                "text": decode_sms_text(assembled.text),
                 "at": assembled.timestamp or now_iso(),
             },
         )
