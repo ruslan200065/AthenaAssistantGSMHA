@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from hmac import compare_digest
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -98,7 +99,7 @@ def create_app(config: Config) -> FastAPI:
         # Query tokens leak into access logs/history: allow them only for
         # streaming endpoints (<img>, EventSource) that cannot set headers.
         path = request.url.path
-        if path.startswith("/api/events"):
+        if path == "/api/events":
             return token
         return None
 
@@ -107,7 +108,7 @@ def create_app(config: Config) -> FastAPI:
         if not expected:
             return
         supplied = _supplied_token(request, token)
-        if supplied != expected:
+        if supplied is None or not compare_digest(supplied.encode(), expected.encode()):
             raise HTTPException(status_code=401, detail="invalid API token")
 
 

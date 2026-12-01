@@ -95,7 +95,7 @@ room_hint = "Прихожая"
 3. Настройки: `athena_url`, `athena_token`, `api_token`, `modem_port`,
    `pcm_port` (`/dev/ttyUSB4`), `audio_enabled`, `playback_volume`.
 4. Запустите; панель откроется через ingress, API-токен также в
-   `/data/api_token.txt`.
+   `/data/api_token.txt`. Автоматически выданный токен сохраняется при перезапуске.
 
 Для сущностей HA установите HACS-компонент `custom_components/athena_sim7600`
 из того же репозитория: сенсоры, бинарные сенсоры, кнопки, notify-SMS и сервисы.
@@ -155,3 +155,16 @@ python -m sim7600_gateway.tools.probe --port /dev/ttyUSB2
 
 В логи не попадают полные номера и тексты SMS. API защищён токеном. Записи
 разговоров нет; PCM живёт только во время активного звонка/интеркома.
+
+
+В версии 1.3.6 скрипт `deploy/update.sh` готовит зависимости до остановки
+службы и возвращает прежнюю версию, если новая не запускается. Звонки,
+SMS и обновление проверяются отдельно от управления устройствами через HA.
+
+Тесты шлюза с имитацией модема:
+
+```bash
+pip install -e '.[dev]'
+python -m pytest -q
+python scripts/athena_smoke.py
+```

@@ -128,6 +128,8 @@ class AthenaClient:
         }
 
     async def start(self) -> None:
+        if self._task is not None and not self._task.done():
+            return
         if not self.config.enabled:
             log.info("интеграция с Athena выключена в конфиге")
             return
@@ -196,7 +198,11 @@ class AthenaClient:
     async def _run(self) -> None:
         while not self._stopping:
             try:
-                await self._session()
+                try:
+                    await self._session()
+                finally:
+                    self._connected = False
+                    self._ws = None
             except AthenaAuthError as exc:
                 self._fatal = str(exc)
                 self._last_error = str(exc)
@@ -236,13 +242,14 @@ class AthenaClient:
             ssl_context.check_hostname = False
             ssl_context.verify_mode = ssl.CERT_NONE
 
-        log.info("подключение к Athena: %s", self.config.url)
+        log.info("подключение к Athena")
         async with websockets.connect(
             self.config.url,
             open_timeout=10,
             close_timeout=5,
             max_size=2 * 1024 * 1024,
-            ping_interval=None,
+            ping_interval=20,
+            ping_timeout=10,
             ssl=ssl_context,
         ) as ws:
             self._ws = ws
@@ -278,7 +285,7 @@ class AthenaClient:
             home = (message.get("home") or {}).get("name")
             device = (message.get("device") or {}).get("name")
             log.info("подключено к дому «%s», устройство «%s»", home, device)
-            await self._send_heartbeat()
+            await asyncio.wait_for(self._send_heartbeat(), timeout=5)
 
             heartbeat_task = asyncio.create_task(self._heartbeat_loop(), name="athena-heartbeat")
             try:
@@ -380,7 +387,7 @@ class AthenaClient:
         while True:
             await asyncio.sleep(interval)
             try:
-                await self._send_heartbeat()
+                await asyncio.wait_for(self._send_heartbeat(), timeout=5)
             except Exception as exc:
                 log.warning("heartbeat не отправлен: %s", exc)
                 ws = self._ws

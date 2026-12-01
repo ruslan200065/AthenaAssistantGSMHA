@@ -159,13 +159,15 @@ class AtChannel:
         self._trace(">>", line)
         try:
             await self._transport.write(line.encode("ascii", "replace") + b"\r")
-        except (TransportClosed, OSError) as exc:
-            self._pending = None
-            self._fail_link(exc)
-            raise ModemNotConnected(str(exc)) from exc
-        try:
             await asyncio.wait_for(pending.done.wait(), timeout)
             self._timeouts = 0
+        except (TransportClosed, OSError) as exc:
+            self._fail_link(exc)
+            raise ModemNotConnected(str(exc)) from exc
+        except asyncio.CancelledError:
+            if not pending.done.is_set():
+                self._fail_link(ConnectionError("AT-команда прервана до ответа"))
+            raise
         except TimeoutError:
             self._timeouts += 1
             return AtResult(command=line, ok=False, timed_out=True, lines=pending.lines)
@@ -195,73 +197,75 @@ class AtChannel:
             pending = _Pending(command=command, expect_prompt=True)
             self._pending = pending
             self._trace(">>", command)
-            prompt_task = asyncio.create_task(pending.prompt.wait())
-            done_task = asyncio.create_task(pending.done.wait())
             try:
-                await self._transport.write(command.encode("ascii") + b"\r")
-                await asyncio.wait(
-                    {prompt_task, done_task},
-                    timeout=prompt_timeout,
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-            except (TransportClosed, OSError) as exc:
-                if self._pending is pending:
-                    self._pending = None
-                self._fail_link(exc)
-                raise ModemNotConnected(str(exc)) from exc
-            finally:
-                for task in (prompt_task, done_task):
-                    task.cancel()
-                for task in (prompt_task, done_task):
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await task
+                prompt_task = asyncio.create_task(pending.prompt.wait())
+                done_task = asyncio.create_task(pending.done.wait())
+                try:
+                    await self._transport.write(command.encode("ascii") + b"\r")
+                    await asyncio.wait(
+                        {prompt_task, done_task},
+                        timeout=prompt_timeout,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                except (TransportClosed, OSError) as exc:
+                    self._fail_link(exc)
+                    raise ModemNotConnected(str(exc)) from exc
+                finally:
+                    for task in (prompt_task, done_task):
+                        task.cancel()
+                    for task in (prompt_task, done_task):
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await task
 
-            if not pending.prompt_seen:
-                if self._pending is pending:
-                    self._pending = None
-                if pending.done.is_set():
-                    # The modem rejected CMGS before the prompt (ERROR/CMS ERROR).
+                if not pending.prompt_seen or pending.done.is_set():
+                    if pending.done.is_set():
+                        # The modem rejected CMGS before the prompt (ERROR/CMS ERROR).
+                        return AtResult(
+                            command=command,
+                            ok=False,
+                            final=pending.final,
+                            lines=pending.lines,
+                        )
+                    self._timeouts += 1
+                    self._fail_link(TimeoutError("модем не открыл окно отправки SMS"))
+                    return AtResult(command=command, ok=False, timed_out=True, lines=pending.lines)
+
+                payload = pdu.encode("ascii") + b"\x1a"
+                self._trace(">>", f"<PDU {tpdu_length} bytes>")
+                try:
+                    await self._transport.write(payload)
+                except (TransportClosed, OSError) as exc:
+                    self._fail_link(exc)
+                    raise ModemNotConnected(str(exc)) from exc
+
+                pending.expect_prompt = False
+                try:
+                    await asyncio.wait_for(pending.done.wait(), send_timeout)
+                    self._timeouts = 0
+                except TimeoutError:
+                    self._timeouts += 1
+                    self._fail_link(TimeoutError("модем не подтвердил отправку SMS"))
                     return AtResult(
                         command=command,
                         ok=False,
-                        final=pending.final,
+                        timed_out=True,
+                        prompt=True,
                         lines=pending.lines,
                     )
-                self._timeouts += 1
-                return AtResult(command=command, ok=False, timed_out=True, lines=pending.lines)
-
-            payload = pdu.encode("ascii") + b"\x1a"
-            self._trace(">>", f"<PDU {tpdu_length} bytes>")
-            try:
-                await self._transport.write(payload)
-            except (TransportClosed, OSError) as exc:
-                self._fail_link(exc)
-                raise ModemNotConnected(str(exc)) from exc
-
-            pending.expect_prompt = False
-            self._pending = pending
-            try:
-                await asyncio.wait_for(pending.done.wait(), send_timeout)
-                self._timeouts = 0
-            except TimeoutError:
-                self._timeouts += 1
                 return AtResult(
                     command=command,
-                    ok=False,
-                    timed_out=True,
-                    prompt=True,
+                    ok=pending.final == "OK",
+                    final=pending.final,
                     lines=pending.lines,
+                    prompt=True,
                 )
+            except asyncio.CancelledError:
+                if not pending.done.is_set():
+                    self._fail_link(ConnectionError("отправка SMS прервана"))
+                raise
             finally:
                 if self._pending is pending:
                     self._pending = None
-            return AtResult(
-                command=command,
-                ok=pending.final == "OK",
-                final=pending.final,
-                lines=pending.lines,
-                prompt=True,
-            )
 
     # ── reader ───────────────────────────────────────────────────────────────
 

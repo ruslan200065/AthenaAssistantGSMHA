@@ -110,7 +110,7 @@ class GatewayApi:
     # ── server-sent events ───────────────────────────────────────────────────
 
     async def events(self) -> AsyncIterator[dict[str, Any]]:
-        timeout = aiohttp.ClientTimeout(total=None, sock_connect=10, sock_read=None)
+        timeout = aiohttp.ClientTimeout(total=None, sock_connect=10, sock_read=45)
         while True:
             try:
                 async with self._session.get(

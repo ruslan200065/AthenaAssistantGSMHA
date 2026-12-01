@@ -39,15 +39,16 @@ python3 -m venv "$DEST/venv"
 "$DEST/venv/bin/pip" install -r "$DEST/requirements.txt"
 
 if [ ! -f "$CONF_DIR/config.toml" ]; then
-  cp "$SRC/config.example.toml" "$CONF_DIR/config.toml"
+  install -m 0600 "$SRC/config.example.toml" "$CONF_DIR/config.toml"
   sed -i 's#state_dir = "./data"#state_dir = "/var/lib/sim7600-gateway"#' "$CONF_DIR/config.toml"
   API_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
   sed -i "s|api_token = \"change-me-please\"|api_token = \"$API_TOKEN\"|" "$CONF_DIR/config.toml"
   echo "Создан $CONF_DIR/config.toml — отредактируйте URL/токен Athena."
-  echo "Сгенерирован API-токен: $API_TOKEN"
-  echo "Впишите его в Home Assistant (интеграция Athena SIM7600)."
+  echo "API-токен находится в $CONF_DIR/config.toml. Используйте его при настройке интеграции Athena SIM7600."
 fi
 
+chown sim7600:root "$CONF_DIR/config.toml"
+chmod 0600 "$CONF_DIR/config.toml"
 chown -R sim7600:sim7600 "$STATE_DIR"
 
 install -m 0644 "$SRC/deploy/sim7600-gateway.service" /etc/systemd/system/sim7600-gateway.service
